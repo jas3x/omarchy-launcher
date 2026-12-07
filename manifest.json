@@ -12,5 +12,6 @@
   "entryPoints": {
     "overlay": "Launcher.qml"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "homepage": "https://github.com/jas3x/omarchy-launcher"
 }
