@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Helper for jason.launcher.
+
+Subcommands:
+  apps                 List desktop entries as JSON.
+  files QUERY LIMIT    Find files by name under $HOME as JSON.
+  windows              List mapped Hyprland windows as JSON.
+  show                 Print the launcher's current shortcut chord.
+  bind CHORD           Rebind the launcher shortcut and reload Hyprland.
+
+The shortcut lives in a managed block at the end of
+~/.config/hypr/bindings.lua so it stays a normal Hyprland binding.
+"""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+BINDINGS = os.path.join(HOME, ".config", "hypr", "bindings.lua")
+USAGE = os.path.join(HOME, ".local", "state", "omarchy", "launcher-usage.json")
+MAX_USAGE_ENTRIES = 500
+CONFIG = os.path.join(HOME, ".config", "omarchy", "launcher.json")
+MAX_CONFIG_BYTES = 64 * 1024
+ENGINES = [
+    {"id": "duckduckgo", "name": "DuckDuckGo", "url": "https://duckduckgo.com/?q="},
+    {"id": "google", "name": "Google", "url": "https://www.google.com/search?q="},
+    {"id": "bing", "name": "Bing", "url": "https://www.bing.com/search?q="},
+    {"id": "brave", "name": "Brave Search", "url": "https://search.brave.com/search?q="},
+    {"id": "startpage", "name": "Startpage", "url": "https://www.startpage.com/sp/search?query="},
+    {"id": "kagi", "name": "Kagi", "url": "https://kagi.com/search?q="},
+]
+MARK_START = "-- >>> launcher shortcut (managed by jason.launcher) >>>"
+MARK_END = "-- <<< launcher shortcut <<<"
+DEFAULT_CHORD = "SUPER + A"
+MAX_BINDINGS_BYTES = 512 * 1024
+MAX_APPS = 2000
+
+MODS = ("SUPER", "CTRL", "ALT", "SHIFT")
+MOD_ALIASES = {
+    "WIN": "SUPER", "LOGO": "SUPER", "META": "SUPER", "MOD4": "SUPER",
+    "CONTROL": "CTRL", "CTL": "CTRL", "MOD1": "ALT", "OPTION": "ALT",
+}
+KEY_RE = re.compile(
+    r"^(?:[A-Z0-9]|SPACE|RETURN|TAB|ESCAPE|F(?:[1-9]|1[0-2])|UP|DOWN|LEFT|RIGHT|"
+    r"HOME|END|PAGEUP|PAGEDOWN|BACKSPACE|DELETE|INSERT|PRINT|PERIOD|COMMA|SLASH|"
+    r"SEMICOLON|MINUS|EQUAL|BACKSLASH|GRAVE|APOSTROPHE|BRACKETLEFT|BRACKETRIGHT)$"
+)
+
+
+def emit(value):
+    sys.stdout.write(json.dumps(value, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def clip(value, limit):
+    text = str(value)
+    return text[:limit]
+
+
+# ------------------------------------------------------------------ apps
+
+def application_dirs():
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+    dirs = [os.path.join(data_home, "applications")]
+    for base in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if base:
+            dirs.append(os.path.join(base, "applications"))
+    dirs.extend([
+        "/var/lib/flatpak/exports/share/applications",
+        os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "applications"),
+        "/var/lib/snapd/desktop/applications",
+    ])
+    seen = set()
+    out = []
+    for directory in dirs:
+        if directory in seen or not os.path.isdir(directory):
+            continue
+        seen.add(directory)
+        out.append(directory)
+    return out
+
+
+def parse_exec(raw):
+    # Drop desktop-entry field codes (%f, %U, ...), keeping %% as %.
+    cleaned = re.sub(r"%[fFuUdDnNickvm]", "", raw)
+    cleaned = cleaned.replace("%%", "%")
+    try:
+        argv = shlex.split(cleaned)
+    except ValueError:
+        return []
+    return [clip(a, 512) for a in argv[:32]]
+
+
+def parse_desktop(path):
+    name = comment = icon = exec_raw = None
+    keywords = []
+    terminal = no_display = hidden = False
+    entry_type = "Application"
+    in_group = False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if line.startswith("["):
+                    in_group = line == "[Desktop Entry]"
+                    continue
+                if not in_group or "=" not in line or line.startswith("#"):
+                    continue
+                key, value = line.split("=", 1)
+                if key == "Name" and name is None:
+                    name = value
+                elif key == "Comment" and comment is None:
+                    comment = value
+                elif key == "Icon" and icon is None:
+                    icon = value
+                elif key == "Exec" and exec_raw is None:
+                    exec_raw = value
+                elif key == "Keywords" and not keywords:
+                    keywords = [k.strip() for k in value.split(";") if k.strip()][:12]
+                elif key == "Terminal":
+                    terminal = value.strip().lower() == "true"
+                elif key == "NoDisplay":
+                    no_display = value.strip().lower() == "true"
+                elif key == "Hidden":
+                    hidden = value.strip().lower() == "true"
+                elif key == "Type":
+                    entry_type = value.strip()
+    except OSError:
+        return None
+
+    if not name or not exec_raw or entry_type != "Application" or no_display or hidden:
+        return None
+    argv = parse_exec(exec_raw)
+    if not argv:
+        return None
+    return {
+        "name": clip(name, 200),
+        "comment": clip(comment or "", 300),
+        "icon": clip(icon or "", 200),
+        "keywords": [clip(k, 80) for k in keywords],
+        "exec": argv,
+        "terminal": terminal,
+    }
+
+
+def read_usage():
+    try:
+        with open(USAGE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    usage = {}
+    for key, value in data.items():
+        if isinstance(key, str) and isinstance(value, int) and 0 < value <= 1000000000:
+            usage[key] = value
+        if len(usage) >= MAX_USAGE_ENTRIES:
+            break
+    return usage
+
+
+def write_usage(usage):
+    directory = os.path.dirname(USAGE)
+    os.makedirs(directory, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".usage-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(usage, handle, ensure_ascii=False, sort_keys=True)
+        os.replace(temporary, USAGE)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def read_config():
+    try:
+        with open(CONFIG, "r", encoding="utf-8") as handle:
+            raw = handle.read(MAX_CONFIG_BYTES)
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    clean = {}
+    for key, value in list(data.items())[:64]:
+        if isinstance(key, str) and len(key) <= 64 and isinstance(value, (str, int, float, bool)):
+            if isinstance(value, str) and len(value) > 2048:
+                value = value[:2048]
+            clean[key] = value
+    return clean
+
+
+def write_config(config):
+    directory = os.path.dirname(CONFIG)
+    os.makedirs(directory, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".launcher-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(config, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, CONFIG)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def engine_by_id(engine_id):
+    for engine in ENGINES:
+        if engine["id"] == engine_id:
+            return engine
+    return ENGINES[0]
+
+
+def cmd_engine_list():
+    emit(ENGINES)
+
+
+def cmd_engine_show():
+    config = read_config()
+    emit(engine_by_id(str(config.get("webSearchEngine", ENGINES[0]["id"]))))
+
+
+def cmd_engine_set(args):
+    if not args:
+        raise ValueError("engine-set needs an id")
+    engine_id = str(args[0])
+    if not any(engine["id"] == engine_id for engine in ENGINES):
+        raise ValueError("unknown engine: " + engine_id)
+    config = read_config()
+    config["webSearchEngine"] = engine_id
+    write_config(config)
+    emit(engine_by_id(engine_id))
+
+
+def cmd_record(args):
+    if not args:
+        raise ValueError("record needs an id")
+    desktop_id = str(args[0])
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,239}$", desktop_id):
+        raise ValueError("bad id")
+    usage = read_usage()
+    usage[desktop_id] = min(1000000000, usage.get(desktop_id, 0) + 1)
+    if len(usage) > MAX_USAGE_ENTRIES:
+        kept = sorted(usage.items(), key=lambda item: item[1], reverse=True)[:MAX_USAGE_ENTRIES]
+        usage = dict(kept)
+    write_usage(usage)
+    emit({})
+
+
+def cmd_apps():
+    apps = []
+    seen = set()
+    seen_names = set()
+    usage = read_usage()
+    for directory in application_dirs():
+        for root, _dirs, files in os.walk(directory):
+            for filename in sorted(files):
+                if not filename.endswith(".desktop"):
+                    continue
+                path = os.path.join(root, filename)
+                rel = os.path.relpath(path, directory)
+                desktop_id = rel.replace(os.sep, "-")
+                if desktop_id in seen:
+                    continue
+                seen.add(desktop_id)
+                entry = parse_desktop(path)
+                if entry is None:
+                    continue
+                # The same app often ships several desktop files (one per
+                # action or vendor copy); one row per name is enough.
+                dedupe = (entry["name"].lower(), entry["exec"][0] if entry["exec"] else "")
+                if dedupe in seen_names:
+                    continue
+                seen_names.add(dedupe)
+                entry["id"] = clip(desktop_id, 240)
+                entry["uses"] = usage.get(desktop_id, 0)
+                apps.append(entry)
+                if len(apps) >= MAX_APPS:
+                    break
+            if len(apps) >= MAX_APPS:
+                break
+        if len(apps) >= MAX_APPS:
+            break
+    apps.sort(key=lambda a: a["name"].lower())
+    emit(apps)
+
+
+# ----------------------------------------------------------------- files
+
+def cmd_files(args):
+    query = args[0] if args else ""
+    try:
+        limit = max(1, min(int(args[1]) if len(args) > 1 else 40, 200))
+    except ValueError:
+        limit = 40
+    query = query.strip()
+    if not query:
+        emit([])
+        return
+    fd = shutil.which("fd") or shutil.which("fdfind")
+    if not fd:
+        emit([])
+        return
+
+    argv = [fd, "--hidden", "--type", "f", "--ignore-case", "--fixed-strings"]
+    for pattern in (
+        ".git", "node_modules", ".cache", "__pycache__", "Trash",
+        "chromium", "google-chrome", "BraveSoftware", ".mozilla", "Code Cache",
+        "site-packages", "dist-packages", ".venv", "venv", ".cargo", ".rustup",
+        ".gradle", ".m2", ".npm", "Steam", "snap", ".var",
+    ):
+        argv += ["--exclude", pattern]
+    argv += [query, HOME]
+    paths = []
+    try:
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, errors="replace",
+        )
+        try:
+            for line in proc.stdout:
+                candidate = line.rstrip("\n")
+                if candidate:
+                    paths.append(candidate)
+                if len(paths) >= limit * 3:
+                    break
+        finally:
+            proc.kill()
+            proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        emit([])
+        return
+
+    # Shallow paths first: a match in ~/Projects beats one buried in a build dir.
+    paths.sort(key=lambda p: (p.count(os.sep), len(p), p))
+    emit([clip(p, 1024) for p in paths[:limit]])
+
+
+# --------------------------------------------------------------- windows
+
+def cmd_windows():
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "-j", "clients"], capture_output=True, text=True, timeout=2,
+        )
+        clients = json.loads(proc.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        emit([])
+        return
+    rows = []
+    if isinstance(clients, list):
+        for client in clients:
+            if not isinstance(client, dict):
+                continue
+            if client.get("mapped") is False or client.get("hidden") is True:
+                continue
+            title = clip(client.get("title") or "", 200)
+            if not title:
+                continue
+            workspace = client.get("workspace") or {}
+            rows.append({
+                "address": clip(client.get("address") or "", 40),
+                "title": title,
+                "class": clip(client.get("class") or "", 120),
+                "workspace": clip(workspace.get("name") or "", 80) if isinstance(workspace, dict) else "",
+                "focus": client.get("focusHistoryID", 999),
+            })
+    rows.sort(key=lambda r: (r["focus"], r["title"].lower()))
+    emit(rows[:200])
+
+
+# --------------------------------------------------------------- binding
+
+def read_bindings():
+    try:
+        with open(BINDINGS, "r", encoding="utf-8", errors="surrogateescape") as handle:
+            return handle.read(MAX_BINDINGS_BYTES)
+    except FileNotFoundError:
+        return ""
+
+
+def block_span(text):
+    start = text.find(MARK_START)
+    if start < 0:
+        return None
+    end = text.find(MARK_END, start)
+    if end < 0:
+        return None
+    end += len(MARK_END)
+    if end < len(text) and text[end] == "\n":
+        end += 1
+    return start, end
+
+
+def current_chord(text):
+    span = block_span(text)
+    if span is None:
+        return DEFAULT_CHORD, False
+    match = re.search(r'o\.bind\(\s*"([^"]+)"', text[span[0]:span[1]])
+    if not match:
+        return DEFAULT_CHORD, True
+    return match.group(1), True
+
+
+def normalize_chord(raw):
+    parts = [p.strip().upper() for p in re.split(r"\s*\+\s*|\s+", str(raw).strip()) if p.strip()]
+    mods = []
+    keys = []
+    for part in parts:
+        part = MOD_ALIASES.get(part, part)
+        if part in MODS:
+            if part not in mods:
+                mods.append(part)
+        else:
+            keys.append(part)
+    if len(keys) != 1:
+        raise ValueError("a shortcut needs exactly one key")
+    key = keys[0]
+    if not KEY_RE.match(key):
+        raise ValueError("unsupported key: " + key)
+    if not mods and not key.startswith("F"):
+        raise ValueError("a shortcut needs a modifier")
+    ordered = [m for m in MODS if m in mods]
+    return " + ".join(ordered + [key])
+
+
+def cmd_show():
+    chord, managed = current_chord(read_bindings())
+    emit({"chord": chord, "managed": managed, "default": DEFAULT_CHORD})
+
+
+def cmd_bind(args):
+    if not args:
+        raise ValueError("bind needs a chord")
+    chord = normalize_chord(" ".join(args))
+    text = read_bindings()
+    previous, managed = current_chord(text)
+    lines = [MARK_START]
+    if previous != chord:
+        lines.append('hl.unbind("%s")' % previous)
+    # Take over the new chord too: a reload re-creates the default binds, and
+    # the launcher should own its shortcut rather than share it with Exposé.
+    lines.append('hl.unbind("%s")' % chord)
+    lines.append('o.bind("%s", "Launcher", { panel = "jason.launcher" })' % chord)
+    lines.append(MARK_END)
+    block = "\n".join(lines) + "\n"
+
+    span = block_span(text)
+    if span is not None:
+        updated = text[:span[0]] + block + text[span[1]:]
+    else:
+        separator = "" if text == "" or text.endswith("\n") else "\n"
+        prefix = "" if text == "" else "\n"
+        updated = text + separator + prefix + block
+
+    directory = os.path.dirname(BINDINGS)
+    os.makedirs(directory, exist_ok=True)
+    mode = 0o644
+    if os.path.exists(BINDINGS):
+        mode = os.stat(BINDINGS).st_mode & 0o777
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".bindings-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(updated)
+        os.chmod(temporary, mode)
+        os.replace(temporary, BINDINGS)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+    try:
+        subprocess.run(["hyprctl", "reload"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    emit({"chord": chord, "previous": previous, "managed": managed})
+
+
+# ------------------------------------------------------------------ main
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write(__doc__ or "")
+        return 2
+    command = argv[1]
+    rest = argv[2:]
+    try:
+        if command == "apps":
+            cmd_apps()
+        elif command == "files":
+            cmd_files(rest)
+        elif command == "windows":
+            cmd_windows()
+        elif command == "show":
+            cmd_show()
+        elif command == "bind":
+            cmd_bind(rest)
+        elif command == "record":
+            cmd_record(rest)
+        elif command == "engine-list":
+            cmd_engine_list()
+        elif command == "engine-show":
+            cmd_engine_show()
+        elif command == "engine-set":
+            cmd_engine_set(rest)
+        else:
+            sys.stderr.write("unknown command: %s\n" % command)
+            return 2
+    except ValueError as error:
+        emit({"error": str(error)})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

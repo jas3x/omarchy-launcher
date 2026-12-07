@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "jason.launcher",
+  "name": "Launcher",
+  "version": "1.0.0",
+  "author": "jason",
+  "description": "A Spotlight-style launcher for Omarchy: apps, files, windows, calculator, unit conversion, commands and web search from one keyboard-first overlay, with a built-in shortcut changer.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Launcher.qml"
+  },
+  "license": "MIT"
+}
